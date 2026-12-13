@@ -41,7 +41,7 @@ Tofy never runs Terraform and never merges. It only renders files and opens PRs;
   - Requesters pick a TTL within the policy and may extend it later only if the policy is extendable. Shortening is always allowed.
   - In-app reminders (and Slack, if enabled) go out 7 days and 1 day before expiry.
   - On expiry Tofy opens the removal PR, or closes the creation PR if it was never merged.
-  - Moving the expiry into the future while the removal PR is open closes that PR and makes the request active again. Closing a removal PR by hand keeps the request only if it has not expired; an expired one gets a new removal PR from the next sweep.
+  - Moving the expiry into the future while the removal PR that expiry opened is still open closes that PR and makes the request active again. A removal PR from **Remove now** stays open. Closing a removal PR by hand keeps the request only if it has not expired; an expired one gets a new removal PR from the next sweep.
 - **Roles** come from the OIDC groups claim and are refreshed at every sign-in:
   - Members of `TOFY_ADMIN_GROUP` are admins: they manage everything, including git connections.
   - Members of a template's owner group can edit it and see and act on its requests.
