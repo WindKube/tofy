@@ -24,7 +24,7 @@ Tofy never runs Terraform and never merges. It only renders files and opens PRs;
   - `.Request.ID`, `.Request.RequesterEmail`, `.Request.RequesterName`
   - `.Template.Name`, `.Template.Slug`, `.Template.Version`
 
-  Functions: `lower`, `upper`, `slug`, `quote`, `default`, `join`, `now`. Terraform's own `${...}` and `%{...}` are left alone.
+  Functions: `lower`, `upper`, `slug`, `quote`, `default`, `join`, `now`. Terraform's own `${...}` and `%{...}` are left alone. A rendering may produce at most 1 MiB in total.
 - **Request**: one rendering of a template. Tofy records the rendered files and their hashes. States:
 
   ```
@@ -33,12 +33,15 @@ Tofy never runs Terraform and never merges. It only renders files and opens PRs;
   any step can end in failed (shown with the error; retried jobs come first)
   ```
 
+  A request never overwrites anything: it fails if one of its files already exists on the base branch, and the form refuses paths that another live request on the same repository and branch holds. Rendered paths may not start with `.github`, `.forgejo` or `.gitea`, because git hosts run workflows from a pushed branch before anyone reviews it.
+
   Flags: `modified` (a tracked file was changed or deleted on the base branch), `deleted externally` (every tracked file is gone) and `removal overdue` (a removal PR open for more than 72h). If every file was already deleted by hand, the request becomes `removed` without a PR ("removed externally").
 - **Expiry**: a template's policy has `default_ttl_days`, `max_ttl_days` and `extendable`.
   - An empty default means requests never expire.
   - Requesters pick a TTL within the policy and may extend it later only if the policy is extendable. Shortening is always allowed.
   - In-app reminders (and Slack, if enabled) go out 7 days and 1 day before expiry.
   - On expiry Tofy opens the removal PR, or closes the creation PR if it was never merged.
+  - Moving the expiry into the future while the removal PR is open closes that PR and makes the request active again. Closing a removal PR by hand keeps the request only if it has not expired; an expired one gets a new removal PR from the next sweep.
 - **Roles** come from the OIDC groups claim and are refreshed at every sign-in:
   - Members of `TOFY_ADMIN_GROUP` are admins: they manage everything, including git connections.
   - Members of a template's owner group can edit it and see and act on its requests.

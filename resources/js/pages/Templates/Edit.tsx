@@ -177,6 +177,7 @@ export default function Edit({ template, input, connections, versions, isAdmin }
                                 <code className="font-mono">{'{{ .Vars.name }}'}</code>, with lower, upper, slug, quote,
                                 default, join and now. Terraform&apos;s <code className="font-mono">{'${...}'}</code> is
                                 left alone.
+                                {!isAdmin && ' Only admins can change the connection, repository and base branch.'}
                             </CardDescription>
                         </CardHeader>
                         <CardContent className="grid gap-4 sm:grid-cols-3">
@@ -184,6 +185,7 @@ export default function Edit({ template, input, connections, versions, isAdmin }
                                 <NativeSelect
                                     id="connection"
                                     value={spec.target.connection_id}
+                                    disabled={!isAdmin}
                                     onChange={(ev) =>
                                         setSpec({ target: { ...spec.target, connection_id: Number(ev.target.value) } })
                                     }
@@ -202,6 +204,7 @@ export default function Edit({ template, input, connections, versions, isAdmin }
                                 <Input
                                     id="repo"
                                     value={spec.target.repo}
+                                    disabled={!isAdmin}
                                     onChange={(ev) => setSpec({ target: { ...spec.target, repo: ev.target.value } })}
                                 />
                             </Field>
@@ -209,6 +212,7 @@ export default function Edit({ template, input, connections, versions, isAdmin }
                                 <Input
                                     id="base_branch"
                                     value={spec.target.base_branch}
+                                    disabled={!isAdmin}
                                     onChange={(ev) =>
                                         setSpec({ target: { ...spec.target, base_branch: ev.target.value } })
                                     }

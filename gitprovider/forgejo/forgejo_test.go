@@ -79,3 +79,29 @@ func TestParseWebhook(t *testing.T) {
 		t.Fatal("an empty secret must reject webhooks")
 	}
 }
+
+func TestBranchExists(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/repos/org/infra/branches/tofy/request-1":
+			io.WriteString(w, `{"name":"tofy/request-1"}`)
+		case "GET /api/v1/repos/org/infra/branches/broken":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(srv.URL, "tok")
+	ctx := context.Background()
+	if ok, err := p.BranchExists(ctx, "org/infra", "tofy/request-1"); err != nil || !ok {
+		t.Fatalf("existing branch: %v %v", ok, err)
+	}
+	if ok, err := p.BranchExists(ctx, "org/infra", "tofy/request-2"); err != nil || ok {
+		t.Fatalf("missing branch: %v %v", ok, err)
+	}
+	if _, err := p.BranchExists(ctx, "org/infra", "broken"); err == nil {
+		t.Fatal("a server error must not read as a missing branch")
+	}
+}

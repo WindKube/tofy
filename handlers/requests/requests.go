@@ -106,7 +106,7 @@ func Show(r *web.Request) *web.Response {
 		"ttlDays":         ttl,
 		"latest":          policy.Latest(req.CreatedAt),
 		"canRemove":       req.State == lifecycle.Pending || req.State == lifecycle.PROpen || req.State == lifecycle.Active || req.State == lifecycle.Failed,
-		"canChangeExpiry": req.State == lifecycle.Pending || req.State == lifecycle.PROpen || req.State == lifecycle.Active,
+		"canChangeExpiry": !req.State.Terminal(),
 		"now":             now,
 	})
 }

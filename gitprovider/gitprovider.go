@@ -11,6 +11,7 @@ import (
 type Provider interface {
 	// CommitFiles creates branch from base and commits every change in one commit.
 	CommitFiles(ctx context.Context, repo, base, branch, message string, changes []Change) error
+	BranchExists(ctx context.Context, repo, branch string) (bool, error)
 	OpenPR(ctx context.Context, repo string, pr NewPR) (PR, error)
 	ClosePR(ctx context.Context, repo string, number int, comment string) error
 	GetPR(ctx context.Context, repo string, number int) (PR, error)

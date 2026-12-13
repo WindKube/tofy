@@ -19,12 +19,17 @@ import (
 func SweepExpiry(ctx context.Context) error {
 	now := clock.Now(ctx)
 	live := []lifecycle.State{lifecycle.Pending, lifecycle.PROpen, lifecycle.Active, lifecycle.Failed}
-	expired, err := model.Query[models.Request]().WhereIn("state", live).WhereNotNull("expires_at").WhereLe("expires_at", now).Get(ctx)
+	expired, err := model.Query[models.Request]().
+		WhereIn("state", live).
+		WhereNotNull("expires_at").
+		WhereLe("expires_at", now).
+		WhereGroup(removalNotQueued(now)).
+		Get(ctx)
 	if err != nil {
 		return err
 	}
 	for _, req := range expired {
-		if _, err := queue.Dispatch(ctx, Remove{RequestID: req.ID, Reason: "The request expired."}); err != nil {
+		if _, err := QueueRemoval(ctx, req, Remove{RequestID: req.ID, Reason: "The request expired.", Expired: true}); err != nil {
 			return err
 		}
 	}
@@ -44,6 +49,33 @@ func SweepExpiry(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// RemovalQueueTimeout is how long a queued removal blocks another one. A Remove job
+// clears the marker when it gives up, so this only matters if a worker dies mid-job.
+const RemovalQueueTimeout = time.Hour
+
+func removalNotQueued(now time.Time) func(q *model.Builder[models.Request]) *model.Builder[models.Request] {
+	return func(q *model.Builder[models.Request]) *model.Builder[models.Request] {
+		return q.WhereNull("removal_queued_at").OrWhereLt("removal_queued_at", now.Add(-RemovalQueueTimeout))
+	}
+}
+
+// QueueRemoval marks req as having a removal queued and dispatches job, unless a
+// removal is already queued. Of two schedulers or clicks racing, one wins.
+func QueueRemoval(ctx context.Context, req models.Request, job Remove) (bool, error) {
+	now := clock.Now(ctx)
+	queued := false
+	err := db.Transaction(ctx, func(ctx context.Context) error {
+		n, err := model.Query[models.Request]().WhereEq("id", req.ID).WhereGroup(removalNotQueued(now)).Update(ctx, db.Values{"removal_queued_at": now})
+		if err != nil || n == 0 {
+			return err
+		}
+		queued = true
+		_, err = queue.Dispatch(ctx, job)
+		return err
+	})
+	return queued && err == nil, err
 }
 
 func remind(ctx context.Context, req *models.Request, now time.Time) error {

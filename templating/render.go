@@ -2,6 +2,7 @@ package templating
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"path"
 	"regexp"
@@ -46,7 +47,8 @@ type Rendered struct {
 // own ${} and %{} syntax is left alone because only {{ }} is template syntax.
 func Render(spec Spec, data Data, now time.Time) (Rendered, error) {
 	var out Rendered
-	base, err := expand("path pattern", spec.PathPattern, data, now)
+	budget := MaxRenderedBytes
+	base, err := expand("path pattern", spec.PathPattern, data, now, &budget)
 	if err != nil {
 		return out, err
 	}
@@ -58,7 +60,7 @@ func Render(spec Spec, data Data, now time.Time) (Rendered, error) {
 
 	seen := map[string]bool{}
 	for _, f := range spec.Files {
-		name, err := expand("file name "+f.Name, f.Name, data, now)
+		name, err := expand("file name "+f.Name, f.Name, data, now, &budget)
 		if err != nil {
 			return out, err
 		}
@@ -70,7 +72,7 @@ func Render(spec Spec, data Data, now time.Time) (Rendered, error) {
 			return out, fmt.Errorf("two files render to %s", full)
 		}
 		seen[full] = true
-		content, err := expand(f.Name, f.Content, data, now)
+		content, err := expand(f.Name, f.Content, data, now, &budget)
 		if err != nil {
 			return out, err
 		}
@@ -81,25 +83,47 @@ func Render(spec Spec, data Data, now time.Time) (Rendered, error) {
 	if strings.TrimSpace(title) == "" {
 		title = "Tofy: {{ .Template.Name }} at {{ .Request.ID }}"
 	}
-	if out.Title, err = expand("PR title", title, data, now); err != nil {
+	if out.Title, err = expand("PR title", title, data, now, &budget); err != nil {
 		return out, err
 	}
-	if out.Body, err = expand("PR body", spec.PullRequest.Body, data, now); err != nil {
+	if out.Body, err = expand("PR body", spec.PullRequest.Body, data, now, &budget); err != nil {
 		return out, err
 	}
 	return out, nil
 }
 
-func expand(name, text string, data Data, now time.Time) (string, error) {
+// MaxRenderedBytes caps everything one Render writes, so a template such as
+// {{ range 2000000000 }}x{{ end }} fails instead of exhausting memory.
+const MaxRenderedBytes = 1 << 20
+
+var ErrTooLarge = fmt.Errorf("the rendered output exceeds %d KiB", MaxRenderedBytes>>10)
+
+type cappedWriter struct {
+	buf  bytes.Buffer
+	left *int
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	if len(p) > *w.left {
+		return 0, ErrTooLarge
+	}
+	*w.left -= len(p)
+	return w.buf.Write(p)
+}
+
+func expand(name, text string, data Data, now time.Time, budget *int) (string, error) {
 	t, err := template.New(name).Option("missingkey=error").Funcs(funcs(now)).Parse(text)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", name, err)
 	}
-	var buf bytes.Buffer
-	if err := t.Execute(&buf, data); err != nil {
+	w := &cappedWriter{left: budget}
+	if err := t.Execute(w, data); err != nil {
+		if errors.Is(err, ErrTooLarge) {
+			return "", fmt.Errorf("%s: %w", name, ErrTooLarge)
+		}
 		return "", fmt.Errorf("%s: %w", name, err)
 	}
-	return buf.String(), nil
+	return w.buf.String(), nil
 }
 
 func funcs(now time.Time) template.FuncMap {
@@ -137,6 +161,9 @@ func Slug(v any) string {
 	return strings.Trim(nonSlug.ReplaceAllString(strings.ToLower(fmt.Sprint(v)), "-"), "-")
 }
 
+// reservedDirs hold CI workflows that git hosts run on push, before anyone reviews the PR.
+var reservedDirs = []string{".github", ".forgejo", ".gitea"}
+
 func cleanBase(p string) (string, error) {
 	p = strings.TrimSpace(p)
 	if p == "" || strings.HasPrefix(p, "/") {
@@ -150,6 +177,12 @@ func cleanBase(p string) (string, error) {
 	clean := path.Clean(p)
 	if clean == "." {
 		return "", fmt.Errorf("path %q must name a directory", p)
+	}
+	first, _, _ := strings.Cut(clean, "/")
+	for _, reserved := range reservedDirs {
+		if strings.EqualFold(first, reserved) {
+			return "", fmt.Errorf("path %q is inside %s, which holds CI configuration", p, reserved)
+		}
 	}
 	return clean + "/", nil
 }

@@ -54,6 +54,8 @@ func TestAppCommitAndPR(t *testing.T) {
 			io.WriteString(w, `{}`)
 		case "GET /repos/acme/infra/contents/a/main.tf":
 			io.WriteString(w, "x = 1\n")
+		case "GET /repos/acme/infra/git/ref/heads/tofy/request-1":
+			io.WriteString(w, `{"ref": "refs/heads/tofy/request-1"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -85,6 +87,12 @@ func TestAppCommitAndPR(t *testing.T) {
 	}
 	if _, exists, err := p.ReadFile(ctx, "acme/infra", "main", "a/gone.tf"); err != nil || exists {
 		t.Fatalf("missing file: %v %v", exists, err)
+	}
+	if ok, err := p.BranchExists(ctx, "acme/infra", "tofy/request-1"); err != nil || !ok {
+		t.Fatalf("existing branch: %v %v", ok, err)
+	}
+	if ok, err := p.BranchExists(ctx, "acme/infra", "tofy/request-2"); err != nil || ok {
+		t.Fatalf("missing branch: %v %v", ok, err)
 	}
 	if got := auth["POST /repos/acme/infra/pulls"]; got != "Bearer inst-token" {
 		t.Fatalf("repo calls must use the installation token, got %q", got)

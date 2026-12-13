@@ -2,7 +2,6 @@ package removals
 
 import (
 	"go.laravel.com/inertia"
-	"go.laravel.com/queue"
 	"go.laravel.com/web"
 
 	"app/actions"
@@ -21,10 +20,15 @@ func Store(r *web.Request) *web.Response {
 		return web.Back()
 	}
 	user := models.CurrentUser(r)
-	if err := actions.Record(r, &req, user, models.NoteEvent, "Removal requested."); err != nil {
+	queued, err := actions.QueueRemoval(r, req, actions.Remove{RequestID: req.ID, ActorID: &user.ID, Reason: "Removal requested by " + user.Email + "."})
+	if err != nil {
 		return web.Fail(err)
 	}
-	if _, err := queue.Dispatch(r, actions.Remove{RequestID: req.ID, ActorID: &user.ID, Reason: "Removal requested by " + user.Email + "."}); err != nil {
+	if !queued {
+		inertia.Flash(r, "toast", "A removal is already queued.")
+		return web.RedirectRoute("requests.show", "request", req.ID)
+	}
+	if err := actions.Record(r, &req, user, models.NoteEvent, "Removal requested."); err != nil {
 		return web.Fail(err)
 	}
 	inertia.Flash(r, "toast", "Removal queued.")

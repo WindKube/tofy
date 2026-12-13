@@ -76,7 +76,7 @@ export default function Show({ request: r, events, policy, ttlDays, latest, canR
                 </div>
 
                 {r.error && r.state !== 'removed' && (
-                    <Alert variant="destructive">
+                    <Alert variant="destructive" data-testid="request-error">
                         <AlertTriangle />
                         <AlertTitle>Last error</AlertTitle>
                         <AlertDescription className="font-mono text-xs">{r.error}</AlertDescription>
@@ -158,6 +158,11 @@ export default function Show({ request: r, events, policy, ttlDays, latest, canR
                                     {policy.extendable ? 'Extending is allowed' : 'Only shortening is allowed'}
                                     {policy.max_ttl_days ? `, up to ${policy.max_ttl_days} days.` : '.'}
                                 </p>
+                                {r.state === 'removal_pr_open' && (
+                                    <p className="text-xs text-muted-foreground">
+                                        A new expiry in the future closes the removal PR and keeps the files.
+                                    </p>
+                                )}
                                 {expiry.errors.ttl_days && (
                                     <p className="text-xs text-destructive">{expiry.errors.ttl_days}</p>
                                 )}

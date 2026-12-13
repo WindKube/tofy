@@ -37,6 +37,7 @@ type Request struct {
 	RemovalPRNumber   *int                    `json:"removal_pr_number" db:"removal_pr_number"`
 	RemovalPRURL      *string                 `json:"removal_pr_url" db:"removal_pr_url"`
 	RemovalOpenedAt   *time.Time              `json:"removal_opened_at"`
+	RemovalQueuedAt   *time.Time              `json:"removal_queued_at"`
 	Modified          bool                    `json:"modified" db:",default"`
 	DeletedExternally bool                    `json:"deleted_externally" db:",default"`
 	RemovedExternally bool                    `json:"removed_externally" db:",default"`

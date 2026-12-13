@@ -67,6 +67,14 @@ func (p *Provider) CommitFiles(ctx context.Context, repo, base, branch, message 
 	return p.api.Do(ctx, http.MethodPost, "/repos/"+repo+"/contents", body, nil)
 }
 
+func (p *Provider) BranchExists(ctx context.Context, repo, branch string) (bool, error) {
+	err := p.api.Do(ctx, http.MethodGet, "/repos/"+repo+"/branches/"+escapePath(branch), nil, nil)
+	if gitprovider.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 type pull struct {
 	Number  int    `json:"number"`
 	HTMLURL string `json:"html_url"`

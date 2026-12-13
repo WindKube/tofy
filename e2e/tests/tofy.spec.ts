@@ -146,6 +146,33 @@ test('a user outside the allowed groups cannot see or request the template', asy
     expect(preview.status()).toBe(403);
 });
 
+test('a template owner edits the template but cannot move its target or write CI files', async ({ browser }) => {
+    const page = await signIn(browser, 'owner@example.com');
+    await page.goto('/templates');
+    await page.locator('[data-template="rds-read-replica"]').getByRole('link', { name: 'Edit' }).click();
+    await expect(page.locator('#repo')).toBeDisabled();
+    await expect(page.locator('#connection')).toBeDisabled();
+    await expect(page.locator('#base_branch')).toBeDisabled();
+
+    // Bypass the disabled inputs to prove the server keeps the target.
+    for (const id of ['#repo', '#base_branch']) {
+        await page.locator(id).evaluate((el) => el.removeAttribute('disabled'));
+    }
+    await page.locator('#repo').fill('infra/secrets');
+    await page.locator('#base_branch').fill('prod');
+    await page.locator('#description').fill('A read replica of an existing RDS instance, owned by devops.');
+    await page.getByTestId('save-template').click();
+    await expect(page.getByRole('status')).toHaveText('Saved as a new version.');
+    await page.reload();
+    await expect(page.locator('#repo')).toHaveValue(REPO);
+    await expect(page.locator('#base_branch')).toHaveValue('main');
+    await expect(page.locator('#description')).toHaveValue(/owned by devops/);
+
+    await page.locator('#path_pattern').fill('.github/workflows/');
+    await page.getByTestId('save-template').click();
+    await expect(page.getByText('holds CI configuration')).toBeVisible();
+});
+
 test('a requester gets a PR, it merges, drift is flagged, and Remove now deletes the files', async ({ browser }) => {
     const page = await signIn(browser, 'dev@example.com');
     await fetch(`${process.env.FAKESLACK_URL ?? 'http://fakeslack:8080'}/messages`, { method: 'DELETE' });
@@ -174,6 +201,11 @@ test('a requester gets a PR, it merges, drift is flagged, and Remove now deletes
 
     await mergePR(pr);
     await expect(page.locator('[data-state-badge="active"]')).toBeVisible({ timeout: 60_000 });
+
+    await requestReplica(page, 'orders-replica');
+    await page.getByRole('button', { name: 'Submit request' }).click();
+    await expect(page.getByText(/Request #\d+ already holds these files: rds\/orders-replica\/main\.tf/)).toBeVisible();
+    await page.goto(requestURL);
 
     await waitFor('slack messages for the merge', async () => {
         const msgs = await slackMessages();
@@ -232,6 +264,22 @@ test('a requester gets a PR, it merges, drift is flagged, and Remove now deletes
     });
 });
 
+test('a request never overwrites files that already exist on the base branch', async ({ browser }) => {
+    await forgejo('POST', `/repos/${REPO}/contents/rds/legacy-db/main.tf`, {
+        branch: 'main',
+        message: 'Hand-written replica',
+        content: Buffer.from('# managed by hand\n').toString('base64'),
+    });
+    const page = await signIn(browser, 'dev@example.com');
+    await requestReplica(page, 'legacy-db');
+    await page.getByRole('button', { name: 'Submit request' }).click();
+    await expect(page).toHaveURL(/\/requests\/\d+$/);
+    await expect(page.locator('[data-state-badge="failed"]')).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId('request-error')).toContainText('already exist on main');
+    await expect(page.getByTestId('pr-link')).toHaveCount(0);
+    expect(await readFile('rds/legacy-db/main.tf')).toBe('# managed by hand\n');
+});
+
 test('cancelling an unmerged request closes its PR', async ({ browser }) => {
     const page = await signIn(browser, 'dev@example.com');
     await requestReplica(page, 'cancel-me');
@@ -245,7 +293,7 @@ test('cancelling an unmerged request closes its PR', async ({ browser }) => {
     expect(info.merged).toBe(false);
 });
 
-test('an expired request gets a removal PR from the scheduler', async ({ browser }) => {
+test('an expired request gets a removal PR, and extending the expiry withdraws it', async ({ browser }) => {
     const page = await signIn(browser, 'dev@example.com');
     await requestReplica(page, 'short-lived', 1);
     const pr = await submitAndWaitForPR(page);
@@ -256,9 +304,32 @@ test('an expired request gets a removal PR from the scheduler', async ({ browser
         await setClock(2 * 24 * 3600);
         await expect(page.getByTestId('removal-pr-link')).toBeVisible({ timeout: 90_000 });
         await expect(page.getByTestId('timeline')).toContainText('The request expired.');
+        const expiredRemoval = prNumber(await page.getByTestId('removal-pr-link').getAttribute('href'));
+
+        await page.getByLabel('TTL in days from creation').fill('30');
+        await page.getByRole('button', { name: 'Update', exact: true }).click();
+        await expect(page.locator('[data-state-badge="active"]')).toBeVisible({ timeout: 60_000 });
+        await expect(page.getByTestId('removal-pr-link')).toHaveCount(0);
+        const closed = await forgejo<{ state: string; merged: boolean }>(
+            'GET',
+            `/repos/${REPO}/pulls/${expiredRemoval}`,
+        );
+        expect(closed.state).toBe('closed');
+        expect(closed.merged).toBe(false);
+        expect(await readFile('rds/short-lived/main.tf')).not.toBeNull();
+
+        // The scheduler sweeps every minute; the extended request must stay untouched.
+        await page.waitForTimeout(65_000);
+        await page.reload();
+        await expect(page.locator('[data-state-badge="active"]')).toBeVisible();
+        await expect(page.getByTestId('removal-pr-link')).toHaveCount(0);
     } finally {
         await setClock(0);
     }
+
+    page.once('dialog', (d) => void d.accept());
+    await page.getByTestId('remove-now').click();
+    await expect(page.getByTestId('removal-pr-link')).toBeVisible({ timeout: 60_000 });
     const removal = prNumber(await page.getByTestId('removal-pr-link').getAttribute('href'));
     await mergePR(removal);
     await expect(page.locator('[data-state-badge="removed"]')).toBeVisible({ timeout: 60_000 });

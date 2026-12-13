@@ -116,7 +116,12 @@ func Update(r *web.Request) *web.Response {
 	}
 	in.Slug = tmpl.Slug
 	if !s.Admin {
+		current, err := actions.CurrentVersion(r, tmpl)
+		if err != nil {
+			return web.Fail(err)
+		}
 		in.OwnerGroup = tmpl.OwnerGroup
+		in.Spec.Target = current.Spec.V.Target
 	}
 	if errs := in.Check(); len(errs) > 0 {
 		return web.InvalidErrors(actions.Invalid(errs))

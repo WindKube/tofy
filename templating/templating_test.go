@@ -1,6 +1,7 @@
 package templating
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -144,5 +145,56 @@ func TestSpecCheck(t *testing.T) {
 		if errs[k] == "" {
 			t.Errorf("expected %s in %v", k, errs)
 		}
+	}
+}
+
+func TestSpecCheckRejectsCIDirectories(t *testing.T) {
+	spec := rdsSpec()
+	spec.Target = Target{ConnectionID: 1, Repo: "infra/terraform", BaseBranch: "main"}
+	for pattern, bad := range map[string]bool{
+		".github/workflows/":         true,
+		"./.GITEA/{{ .Vars.name }}/": true,
+		".forgejo/":                  true,
+		".github{{ .Vars.name }}/":   false,
+		"rds/.github/":               false,
+	} {
+		spec.PathPattern = pattern
+		if got := spec.Check()["spec.path_pattern"] != ""; got != bad {
+			t.Errorf("%s: path_pattern error = %v, want %v", pattern, got, bad)
+		}
+	}
+}
+
+func TestRenderRejectsCIDirectories(t *testing.T) {
+	for _, pattern := range []string{".github/workflows/", ".Forgejo/x/", "./.gitea/{{ .Vars.name }}/"} {
+		spec := rdsSpec()
+		spec.PathPattern = pattern
+		if _, err := Render(spec, rdsData(), now); err == nil || !strings.Contains(err.Error(), "CI configuration") {
+			t.Errorf("%s: want a CI directory error, got %v", pattern, err)
+		}
+	}
+	spec := rdsSpec()
+	spec.PathPattern = "infra/.github/"
+	if _, err := Render(spec, rdsData(), now); err != nil {
+		t.Errorf("a nested .github is not CI configuration: %v", err)
+	}
+}
+
+func TestRenderCapsOutput(t *testing.T) {
+	spec := rdsSpec()
+	spec.Files = []File{{Name: "main.tf", Content: "{{ range 2000000000 }}xxxxxxxx{{ end }}"}}
+	if _, err := Render(spec, rdsData(), now); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("want ErrTooLarge, got %v", err)
+	}
+
+	half := strings.Repeat("x", MaxRenderedBytes/2+1)
+	spec.Files = []File{{Name: "a.tf", Content: half}, {Name: "b.tf", Content: half}}
+	if _, err := Render(spec, rdsData(), now); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("the cap must cover all files together, got %v", err)
+	}
+
+	spec.Files = []File{{Name: "a.tf", Content: half}}
+	if _, err := Render(spec, rdsData(), now); err != nil {
+		t.Fatalf("output under the cap must render: %v", err)
 	}
 }

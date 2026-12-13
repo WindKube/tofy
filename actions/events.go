@@ -2,6 +2,7 @@ package actions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -25,7 +26,10 @@ func Record(ctx context.Context, req *models.Request, actor *models.User, kind m
 	return model.Create(ctx, &ev)
 }
 
-// Move changes a request's state, writes the audit entry and queues notifications.
+// ErrStale means another job or webhook changed the request's state first.
+var ErrStale = errors.New("the request changed state concurrently")
+
+// Move changes a request's state only if it is still in req.State, and writes the audit entry.
 func Move(ctx context.Context, req *models.Request, to lifecycle.State, actor *models.User, message string, extra db.Values) error {
 	from := req.State
 	if err := lifecycle.Transition(from, to); err != nil {
@@ -39,7 +43,14 @@ func Move(ctx context.Context, req *models.Request, to lifecycle.State, actor *m
 		values["finished_at"] = clock.Now(ctx)
 	}
 	err := db.Transaction(ctx, func(ctx context.Context) error {
-		if err := model.Update(ctx, req, values); err != nil {
+		n, err := model.Query[models.Request]().WhereEq("id", req.ID).WhereEq("state", from).Update(ctx, values)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrStale
+		}
+		if err := model.Refresh(ctx, req); err != nil {
 			return err
 		}
 		f, t := string(from), string(to)
@@ -53,8 +64,12 @@ func Move(ctx context.Context, req *models.Request, to lifecycle.State, actor *m
 	return nil
 }
 
+// fail records a job error once: retries that hit the same error leave the timeline alone.
 func fail(ctx context.Context, req *models.Request, err error) error {
 	msg := err.Error()
+	if req.Error != nil && *req.Error == msg {
+		return err
+	}
 	_ = model.Update(ctx, req, db.Values{"error": msg})
 	_ = Record(ctx, req, nil, models.ErrorEvent, msg)
 	return err

@@ -87,6 +87,8 @@ func (s Spec) Check() map[string]string {
 	}
 	if strings.TrimSpace(s.PathPattern) == "" {
 		errs["spec.path_pattern"] = "The path pattern is required."
+	} else if dir := reservedPrefix(s.PathPattern); dir != "" {
+		errs["spec.path_pattern"] = fmt.Sprintf("Files cannot go inside %s, which holds CI configuration.", dir)
 	}
 	if len(s.Files) == 0 {
 		errs["spec.files"] = "Add at least one file."
@@ -117,6 +119,22 @@ func (s Spec) Check() map[string]string {
 		errs["spec.expiry"] = err.Error()
 	}
 	return errs
+}
+
+// reservedPrefix catches a literal reserved first directory at save time; Render
+// checks the rendered path, whatever the placeholders expand to.
+func reservedPrefix(pattern string) string {
+	literal, _, _ := strings.Cut(strings.TrimSpace(pattern), "{{")
+	first, _, complete := strings.Cut(strings.TrimPrefix(literal, "./"), "/")
+	if !complete {
+		return ""
+	}
+	for _, reserved := range reservedDirs {
+		if strings.EqualFold(first, reserved) {
+			return reserved
+		}
+	}
+	return ""
 }
 
 func checkVariable(v Variable) error {

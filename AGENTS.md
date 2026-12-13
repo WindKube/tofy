@@ -65,3 +65,7 @@ Load the relevant skill under `.agents/skills/` when working on these areas:
 - Bare routes skip sessions and CSRF, which is what webhooks need. Web routes called with `fetch` need the `X-CSRF-TOKEN` header from the `csrf-token` meta tag in `resources/views/app.html`.
 - The social OAuth2 provider handles PKCE and state; groups come from the userinfo `Raw` claims. OIDC discovery runs once at boot (with retries), so the IdP must be reachable when the process starts.
 - Inertia v3 `useForm` rejects `unknown` in form data types; use a concrete union such as `VarValue`.
+- `model.Update` updates by ID only. For a compare-and-set use `model.Query[T]().WhereEq("id", id).WhereEq("state", from).Update(ctx, values)`, which returns the affected rows (see `actions.Move`), then `model.Refresh`.
+- `queuetest.Fake` assertions are generic methods: `queued.AssertPushedTimes[actions.Remove](1)`, `queued.AssertNotPushed[actions.Remove]()`.
+- Inside a `db.Transaction`, `queue.Dispatch` on the sync connection waits for the commit; use `client.Attempt` in tests to run a job attempt by hand, with `queuetest.Number(n)` for retries.
+- `go test ./...` uses an in-memory SQLite database unless `DATABASE_URL` is set (`tests/tests.go`); point it at Postgres to test against the production driver.

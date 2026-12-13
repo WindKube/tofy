@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -52,14 +54,31 @@ func (j OpenPR) Handle(ctx context.Context) error {
 		return err
 	}
 	spec := req.Version.Spec.V
-	branch := fmt.Sprintf("tofy/request-%d-%s", req.ID, suffix())
-	changes := make([]gitprovider.Change, len(req.Files.V))
-	for i, f := range req.Files.V {
-		changes[i] = gitprovider.Change{Path: f.Path, Content: f.Content}
+	branch, err := stableBranch(ctx, &req, "branch", req.Branch, fmt.Sprintf("tofy/request-%d", req.ID))
+	if err != nil {
+		return err
 	}
-	message := fmt.Sprintf("%s\n\nTofy request #%d by %s", req.Title, req.ID, req.Requester.Email)
-	if err := git.CommitFiles(ctx, req.Repo, req.BaseBranch, branch, message, changes); err != nil {
-		return fail(ctx, &req, fmt.Errorf("committing files: %w", err))
+	exists, err := git.BranchExists(ctx, req.Repo, branch)
+	if err != nil {
+		return fail(ctx, &req, fmt.Errorf("checking branch %s: %w", branch, err))
+	}
+	if !exists {
+		taken, err := takenPaths(ctx, git, req)
+		if err != nil {
+			return fail(ctx, &req, fmt.Errorf("checking the target paths: %w", err))
+		}
+		if taken != "" {
+			_ = fail(ctx, &req, errors.New(taken))
+			return Move(ctx, &req, lifecycle.Failed, nil, taken, nil)
+		}
+		changes := make([]gitprovider.Change, len(req.Files.V))
+		for i, f := range req.Files.V {
+			changes[i] = gitprovider.Change{Path: f.Path, Content: f.Content}
+		}
+		message := fmt.Sprintf("%s\n\nTofy request #%d by %s", req.Title, req.ID, req.Requester.Email)
+		if err := git.CommitFiles(ctx, req.Repo, req.BaseBranch, branch, message, changes); err != nil {
+			return fail(ctx, &req, fmt.Errorf("committing files: %w", err))
+		}
 	}
 	pr, err := git.OpenPR(ctx, req.Repo, gitprovider.NewPR{
 		Title:     req.Title,
@@ -73,13 +92,82 @@ func (j OpenPR) Handle(ctx context.Context) error {
 		return fail(ctx, &req, fmt.Errorf("opening the pull request: %w", err))
 	}
 	err = Move(ctx, &req, lifecycle.PROpen, nil, fmt.Sprintf("Opened PR #%d.", pr.Number), db.Values{
-		"branch": branch, "pr_number": pr.Number, "pr_url": pr.URL, "error": nil,
+		"pr_number": pr.Number, "pr_url": pr.URL, "error": nil,
 	})
 	if err != nil {
 		return err
 	}
 	Notify(ctx, &req, "pr_opened")
 	return nil
+}
+
+// stableBranch returns the branch already recorded in column, or records a new
+// one first, so every retry commits to and opens its PR from the same branch.
+func stableBranch(ctx context.Context, req *models.Request, column string, current *string, prefix string) (string, error) {
+	if current != nil && *current != "" {
+		return *current, nil
+	}
+	branch := prefix + "-" + suffix()
+	if err := model.Update(ctx, req, db.Values{column: branch}); err != nil {
+		return "", err
+	}
+	return branch, nil
+}
+
+// takenPaths explains why req must not write its files: an older live request on
+// the same target holds one of the paths, or a path already exists on the base branch.
+func takenPaths(ctx context.Context, git gitprovider.Provider, req models.Request) (string, error) {
+	if msg, err := ClaimedPaths(ctx, req); err != nil || msg != "" {
+		return msg, err
+	}
+	var existing []string
+	for _, f := range req.Files.V {
+		_, found, err := git.ReadFile(ctx, req.Repo, req.BaseBranch, f.Path)
+		if err != nil {
+			return "", err
+		}
+		if found {
+			existing = append(existing, f.Path)
+		}
+	}
+	if len(existing) > 0 {
+		return fmt.Sprintf("These files already exist on %s and Tofy will not overwrite them: %s", req.BaseBranch, strings.Join(existing, ", ")), nil
+	}
+	return "", nil
+}
+
+// ClaimedPaths reports the paths of req that another live request on the same
+// connection, repository and base branch already holds. A saved request only
+// yields to older ones, so of two racing submissions the newer one fails.
+func ClaimedPaths(ctx context.Context, req models.Request) (string, error) {
+	q := model.Query[models.Request]().
+		WhereEq("connection_id", req.ConnectionID).
+		WhereEq("repo", req.Repo).
+		WhereEq("base_branch", req.BaseBranch).
+		WhereNotIn("state", []lifecycle.State{lifecycle.Removed, lifecycle.Cancelled})
+	if req.ID != 0 {
+		q = q.WhereLt("id", req.ID)
+	}
+	others, err := q.OrderBy("id").Get(ctx)
+	if err != nil {
+		return "", err
+	}
+	mine := map[string]bool{}
+	for _, f := range req.Files.V {
+		mine[f.Path] = true
+	}
+	for _, other := range others {
+		var shared []string
+		for _, f := range other.Files.V {
+			if mine[f.Path] {
+				shared = append(shared, f.Path)
+			}
+		}
+		if len(shared) > 0 {
+			return fmt.Sprintf("Request #%d already holds these files: %s", other.ID, strings.Join(shared, ", ")), nil
+		}
+	}
+	return "", nil
 }
 
 func creationBody(ctx context.Context, req models.Request, rendered string) string {
@@ -108,15 +196,26 @@ type Remove struct {
 	RequestID int64
 	ActorID   *int64
 	Reason    string
+	// Expired is set by the expiry sweep: the job does nothing if the expiry moved since.
+	Expired bool
 }
 
 func (Remove) JobName() string           { return "tofy.remove" }
 func (Remove) JobOptions() queue.Options { return retry }
 
+// Failed lets the sweep or "Remove now" queue the removal again.
+func (j Remove) Failed(ctx context.Context, err error) error {
+	_, updateErr := model.Query[models.Request]().WhereEq("id", j.RequestID).Update(ctx, db.Values{"removal_queued_at": nil})
+	return updateErr
+}
+
 func (j Remove) Handle(ctx context.Context) error {
 	req, err := model.Query[models.Request]().With("requester").Find(ctx, j.RequestID)
 	if err != nil {
 		return err
+	}
+	if j.Expired && (req.ExpiresAt == nil || req.ExpiresAt.After(clock.Now(ctx))) {
+		return model.Update(ctx, &req, db.Values{"removal_queued_at": nil})
 	}
 	var actor *models.User
 	if j.ActorID != nil {
@@ -181,17 +280,26 @@ func openRemoval(ctx context.Context, req *models.Request, actor *models.User, r
 			changes = append(changes, gitprovider.Change{Path: f.Path, Delete: true})
 		}
 	}
-	branch := fmt.Sprintf("tofy/remove-%d-%s", req.ID, suffix())
+	branch, err := stableBranch(ctx, req, "removal_branch", req.RemovalBranch, fmt.Sprintf("tofy/remove-%d", req.ID))
+	if err != nil {
+		return err
+	}
+	exists, err := git.BranchExists(ctx, req.Repo, branch)
+	if err != nil {
+		return fail(ctx, req, fmt.Errorf("checking branch %s: %w", branch, err))
+	}
 	title := "Remove: " + req.Title
-	if err := git.CommitFiles(ctx, req.Repo, req.BaseBranch, branch, fmt.Sprintf("%s\n\nTofy request #%d", title, req.ID), changes); err != nil {
-		return fail(ctx, req, fmt.Errorf("committing the removal: %w", err))
+	if !exists {
+		if err := git.CommitFiles(ctx, req.Repo, req.BaseBranch, branch, fmt.Sprintf("%s\n\nTofy request #%d", title, req.ID), changes); err != nil {
+			return fail(ctx, req, fmt.Errorf("committing the removal: %w", err))
+		}
 	}
 	pr, err := git.OpenPR(ctx, req.Repo, gitprovider.NewPR{Title: title, Body: removalBody(ctx, req, result, reason), Head: branch, Base: req.BaseBranch})
 	if err != nil {
 		return fail(ctx, req, fmt.Errorf("opening the removal PR: %w", err))
 	}
 	values := db.Values{
-		"removal_branch": branch, "removal_pr_number": pr.Number, "removal_pr_url": pr.URL,
+		"removal_pr_number": pr.Number, "removal_pr_url": pr.URL,
 		"removal_opened_at": clock.Now(ctx), "drift": &db.JSON[drift.Result]{V: result}, "error": nil,
 	}
 	if len(result.Modified) > 0 {
@@ -295,6 +403,10 @@ func PRClosed(ctx context.Context, req *models.Request, removal, merged bool) er
 	if err != nil {
 		return nil
 	}
+	pr := req.PRNumber
+	if removal {
+		pr = req.RemovalPRNumber
+	}
 	var msg, event string
 	values := db.Values{}
 	switch {
@@ -307,16 +419,76 @@ func PRClosed(ctx context.Context, req *models.Request, removal, merged bool) er
 		msg, event = fmt.Sprintf("Removal PR #%d merged: the files are gone.", *req.RemovalPRNumber), "revoked"
 	default:
 		msg, event = fmt.Sprintf("Removal PR #%d was closed without merging: the request is active again.", *req.RemovalPRNumber), "removal_closed"
-		values["removal_pr_number"], values["removal_pr_url"], values["removal_branch"], values["removal_opened_at"] = nil, nil, nil, nil
+		if req.ExpiresAt != nil && !req.ExpiresAt.After(clock.Now(ctx)) {
+			msg += " It is still expired, so Tofy will open a new removal PR; extend the expiry to keep it."
+		}
+		for k, v := range clearedRemoval {
+			values[k] = v
+		}
 	}
 	if err := Move(ctx, req, next, nil, msg, values); err != nil {
+		if errors.Is(err, ErrStale) {
+			slog.InfoContext(ctx, "PR close already applied", "request", req.ID, "pr", *pr)
+			return nil
+		}
 		return err
 	}
 	Notify(ctx, req, event)
-	if next == lifecycle.Active && req.ExpiresAt != nil && !req.ExpiresAt.After(clock.Now(ctx)) {
-		_, err := queue.Dispatch(ctx, Remove{RequestID: req.ID, Reason: "The request expired."})
+	return nil
+}
+
+var clearedRemoval = db.Values{
+	"removal_pr_number": nil, "removal_pr_url": nil, "removal_branch": nil,
+	"removal_opened_at": nil, "removal_queued_at": nil,
+}
+
+// CancelRemoval closes an open removal PR and returns the request to active,
+// after the requester moved the expiry into the future.
+type CancelRemoval struct {
+	RequestID int64
+	ActorID   *int64
+}
+
+func (CancelRemoval) JobName() string           { return "tofy.cancel_removal" }
+func (CancelRemoval) JobOptions() queue.Options { return retry }
+
+func (j CancelRemoval) Handle(ctx context.Context) error {
+	req, err := model.Find[models.Request](ctx, j.RequestID)
+	if err != nil {
 		return err
 	}
+	if req.State != lifecycle.RemovalPROpen || req.RemovalPRNumber == nil {
+		return nil
+	}
+	if req.ExpiresAt != nil && !req.ExpiresAt.After(clock.Now(ctx)) {
+		return nil
+	}
+	git, _, err := services.From(ctx).Git.Provider(ctx, req.ConnectionID)
+	if err != nil {
+		return err
+	}
+	number := *req.RemovalPRNumber
+	if err := git.ClosePR(ctx, req.Repo, number, "Closed by Tofy: the request's expiry was extended."); err != nil {
+		return fail(ctx, &req, fmt.Errorf("closing removal PR #%d: %w", number, err))
+	}
+	var actor *models.User
+	if j.ActorID != nil {
+		if u, err := model.Find[models.User](ctx, *j.ActorID); err == nil {
+			actor = &u
+		}
+	}
+	values := db.Values{"error": nil}
+	for k, v := range clearedRemoval {
+		values[k] = v
+	}
+	err = Move(ctx, &req, lifecycle.Active, actor, fmt.Sprintf("Closed removal PR #%d: the expiry was extended, the request is active again.", number), values)
+	if errors.Is(err, ErrStale) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	Notify(ctx, &req, "removal_closed")
 	return nil
 }
 

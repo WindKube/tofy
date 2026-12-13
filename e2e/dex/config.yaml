@@ -38,3 +38,9 @@ staticPasswords:
       name: Olli Outsider
       userID: 00000000-0000-0000-0000-000000000003
       groups: [marketing]
+    - email: owner@example.com
+      hash: '$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W'
+      username: owner
+      name: Otto Owner
+      userID: 00000000-0000-0000-0000-000000000004
+      groups: [devops]
