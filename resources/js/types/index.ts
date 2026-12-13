@@ -79,6 +79,7 @@ export interface RequestView {
     pr_url: string | null;
     removal_pr_number: number | null;
     removal_pr_url: string | null;
+    removal_expired: boolean;
     modified: boolean;
     deleted_externally: boolean;
     removed_externally: boolean;

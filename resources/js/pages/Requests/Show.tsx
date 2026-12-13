@@ -158,7 +158,7 @@ export default function Show({ request: r, events, policy, ttlDays, latest, canR
                                     {policy.extendable ? 'Extending is allowed' : 'Only shortening is allowed'}
                                     {policy.max_ttl_days ? `, up to ${policy.max_ttl_days} days.` : '.'}
                                 </p>
-                                {r.state === 'removal_pr_open' && (
+                                {r.state === 'removal_pr_open' && r.removal_expired && (
                                     <p className="text-xs text-muted-foreground">
                                         A new expiry in the future closes the removal PR and keeps the files.
                                     </p>

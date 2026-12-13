@@ -6,8 +6,9 @@ import (
 	"go.laravel.com/schema"
 )
 
-func addRemovalQueuedAt(ctx context.Context) error {
+func addRemovalTracking(ctx context.Context) error {
 	return schema.Alter(ctx, "requests", func(table *schema.Blueprint) {
 		table.Timestamp("removal_queued_at").Nullable()
+		table.Boolean("removal_expired").Default(false)
 	})
 }

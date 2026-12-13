@@ -20,6 +20,7 @@ type Host struct {
 	Commits  int
 	Closed   []int
 	failOpen int
+	loseOpen int
 }
 
 type PR struct {
@@ -41,6 +42,14 @@ func (h *Host) Put(branch, path, content string) {
 		h.files[branch] = map[string]string{}
 	}
 	h.files[branch][path] = content
+}
+
+// LoseOpenPRResponse makes the next n OpenPR calls open the PR but report an
+// error, as when a worker dies before it records the PR.
+func (h *Host) LoseOpenPRResponse(n int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.loseOpen = n
 }
 
 // FailOpenPR makes the next n OpenPR calls fail as a flaky host would.
@@ -126,7 +135,22 @@ func (h *Host) OpenPR(_ context.Context, _ string, pr gitprovider.NewPR) (gitpro
 	n := h.next
 	h.next++
 	h.prs[n] = &PR{NewPR: pr, PR: gitprovider.PR{Number: n, URL: fmt.Sprintf("https://git.example.com/pulls/%d", n), Open: true}}
+	if h.loseOpen > 0 {
+		h.loseOpen--
+		return gitprovider.PR{}, ErrUnavailable
+	}
 	return h.prs[n].PR, nil
+}
+
+func (h *Host) FindOpenPR(_ context.Context, _, base, head string) (gitprovider.PR, bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, pr := range h.prs {
+		if pr.Head == head && pr.Base == base && pr.Open {
+			return pr.PR, true, nil
+		}
+	}
+	return gitprovider.PR{}, false, nil
 }
 
 func (h *Host) ClosePR(_ context.Context, _ string, number int, _ string) error {

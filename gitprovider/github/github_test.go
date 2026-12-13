@@ -54,6 +54,12 @@ func TestAppCommitAndPR(t *testing.T) {
 			io.WriteString(w, `{}`)
 		case "GET /repos/acme/infra/contents/a/main.tf":
 			io.WriteString(w, "x = 1\n")
+		case "GET /repos/acme/infra/pulls":
+			if r.URL.Query().Get("head") == "acme:tofy/request-1" && r.URL.Query().Get("state") == "open" && r.URL.Query().Get("base") == "main" {
+				io.WriteString(w, `[{"number": 5, "html_url": "https://gh/acme/infra/pull/5", "state": "open"}]`)
+			} else {
+				io.WriteString(w, `[]`)
+			}
 		case "GET /repos/acme/infra/git/ref/heads/tofy/request-1":
 			io.WriteString(w, `{"ref": "refs/heads/tofy/request-1"}`)
 		default:
@@ -93,6 +99,12 @@ func TestAppCommitAndPR(t *testing.T) {
 	}
 	if ok, err := p.BranchExists(ctx, "acme/infra", "tofy/request-2"); err != nil || ok {
 		t.Fatalf("missing branch: %v %v", ok, err)
+	}
+	if found, ok, err := p.FindOpenPR(ctx, "acme/infra", "main", "tofy/request-1"); err != nil || !ok || found.Number != 5 {
+		t.Fatalf("open PR: %+v %v %v", found, ok, err)
+	}
+	if _, ok, err := p.FindOpenPR(ctx, "acme/infra", "main", "tofy/request-2"); err != nil || ok {
+		t.Fatalf("no PR: %v %v", ok, err)
 	}
 	if got := auth["POST /repos/acme/infra/pulls"]; got != "Bearer inst-token" {
 		t.Fatalf("repo calls must use the installation token, got %q", got)

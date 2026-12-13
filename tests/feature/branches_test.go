@@ -56,3 +56,35 @@ func TestRetriedRemovalReusesItsBranch(t *testing.T) {
 		t.Fatalf("branch %s, open PRs %d", branch, w.git.OpenPRs())
 	}
 }
+
+func TestARetryPicksUpThePROpenedBeforeAWorkerDied(t *testing.T) {
+	w := setup(t)
+	queuetest.New(w.client)
+	req := w.submit("orders")
+	w.git.LoseOpenPRResponse(1)
+
+	w.client.Attempt(actions.OpenPR{RequestID: req.ID}).AssertFailed()
+	w.client.Attempt(actions.OpenPR{RequestID: req.ID}, queuetest.Number(2)).AssertSucceeded()
+
+	req = w.wantState(req, lifecycle.PROpen)
+	if prs := w.git.PRs(); len(prs) != 1 || *req.PRNumber != prs[0].Number {
+		t.Fatalf("want the request to track the one PR, got %+v (request PR %v)", prs, req.PRNumber)
+	}
+}
+
+func TestARetriedRemovalPicksUpThePROpenedBeforeAWorkerDied(t *testing.T) {
+	w := setup(t)
+	queuetest.New(w.client)
+	req := w.active("orders")
+	open := w.git.OpenPRs()
+	w.git.LoseOpenPRResponse(1)
+
+	job := actions.Remove{RequestID: req.ID, Reason: "test"}
+	w.client.Attempt(job).AssertFailed()
+	w.client.Attempt(job, queuetest.Number(2)).AssertSucceeded()
+
+	req = w.wantState(req, lifecycle.RemovalPROpen)
+	if got := w.git.OpenPRs() - open; got != 1 {
+		t.Fatalf("want one removal PR, got %d", got)
+	}
+}

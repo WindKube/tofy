@@ -13,6 +13,8 @@ type Provider interface {
 	CommitFiles(ctx context.Context, repo, base, branch, message string, changes []Change) error
 	BranchExists(ctx context.Context, repo, branch string) (bool, error)
 	OpenPR(ctx context.Context, repo string, pr NewPR) (PR, error)
+	// FindOpenPR returns the open PR from head into base, if there is one.
+	FindOpenPR(ctx context.Context, repo, base, head string) (PR, bool, error)
 	ClosePR(ctx context.Context, repo string, number int, comment string) error
 	GetPR(ctx context.Context, repo string, number int) (PR, error)
 	// ReadFile returns exists=false, not an error, when the path is absent at ref.

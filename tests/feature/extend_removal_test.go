@@ -17,7 +17,11 @@ func expiredWithRemovalPR(w *world, queued *queuetest.Fake) models.Request {
 	req := expire(w, w.active("orders"))
 	w.must(actions.SweepExpiry(w.ctx))
 	w.client.Attempt(actions.Remove{RequestID: req.ID, Reason: "The request expired.", Expired: true}).AssertSucceeded()
-	return w.wantState(req, lifecycle.RemovalPROpen)
+	req = w.wantState(req, lifecycle.RemovalPROpen)
+	if !req.RemovalExpired {
+		w.t.Fatal("a removal opened on expiry must say so")
+	}
+	return req
 }
 
 func TestExtendingAnExpiredRequestWithdrawsItsRemovalPR(t *testing.T) {
@@ -32,6 +36,9 @@ func TestExtendingAnExpiredRequestWithdrawsItsRemovalPR(t *testing.T) {
 	w.client.Attempt(actions.CancelRemoval{RequestID: req.ID, ActorID: &w.requester.ID}).AssertSucceeded()
 
 	req = w.wantState(req, lifecycle.Active)
+	if req.RemovalExpired {
+		t.Fatal("removal_expired must be cleared")
+	}
 	if !slices.Contains(w.git.Closed, removalPR) {
 		t.Fatalf("removal PR #%d should be closed, closed: %v", removalPR, w.git.Closed)
 	}
@@ -100,4 +107,43 @@ func TestARemovalPRCloseSeenTwiceAppliesOnce(t *testing.T) {
 	if n := len(w.events(req, models.StateChange)); n != 4 {
 		t.Fatalf("want 4 state changes, got %d", n)
 	}
+}
+
+func TestChangingTheExpiryKeepsARemoveNowPR(t *testing.T) {
+	w := setup(t)
+	queued := queuetest.New(w.client)
+	req := w.active("orders")
+	_, err := actions.QueueRemoval(w.ctx, req, actions.Remove{RequestID: req.ID, ActorID: &w.owner.ID, Reason: "Remove now"})
+	w.must(err)
+	w.client.Attempt(actions.Remove{RequestID: req.ID, ActorID: &w.owner.ID, Reason: "Remove now"}).AssertSucceeded()
+	req = w.wantState(req, lifecycle.RemovalPROpen)
+	if req.RemovalExpired {
+		t.Fatal("a Remove now PR was not opened by expiry")
+	}
+
+	ttl := 60
+	w.must(actions.ChangeExpiry(w.ctx, &req, &w.requester, &ttl))
+	queued.AssertNotPushed[actions.CancelRemoval]()
+	w.client.Attempt(actions.CancelRemoval{RequestID: req.ID}).AssertSucceeded()
+	req = w.wantState(req, lifecycle.RemovalPROpen)
+	if len(w.git.Closed) != 0 {
+		t.Fatalf("the removal PR must stay open, closed: %v", w.git.Closed)
+	}
+}
+
+func TestChangingTheExpiryKeepsAQueuedRemovalClaimed(t *testing.T) {
+	w := setup(t)
+	queued := queuetest.New(w.client)
+	req := w.active("orders")
+	job := actions.Remove{RequestID: req.ID, ActorID: &w.owner.ID, Reason: "Remove now"}
+	if ok, err := actions.QueueRemoval(w.ctx, req, job); err != nil || !ok {
+		t.Fatalf("first claim: %v %v", ok, err)
+	}
+
+	ttl := 60
+	w.must(actions.ChangeExpiry(w.ctx, &req, &w.requester, &ttl))
+	if ok, err := actions.QueueRemoval(w.ctx, req, job); err != nil || ok {
+		t.Fatalf("a second Remove now must not be queued: %v %v", ok, err)
+	}
+	queued.AssertPushedTimes[actions.Remove](1)
 }

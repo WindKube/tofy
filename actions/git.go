@@ -54,7 +54,7 @@ func (j OpenPR) Handle(ctx context.Context) error {
 		return err
 	}
 	spec := req.Version.Spec.V
-	branch, err := stableBranch(ctx, &req, "branch", req.Branch, fmt.Sprintf("tofy/request-%d", req.ID))
+	branch, err := stableBranch(ctx, &req, "branch", func(r *models.Request) *string { return r.Branch }, fmt.Sprintf("tofy/request-%d", req.ID))
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func (j OpenPR) Handle(ctx context.Context) error {
 			return fail(ctx, &req, fmt.Errorf("committing files: %w", err))
 		}
 	}
-	pr, err := git.OpenPR(ctx, req.Repo, gitprovider.NewPR{
+	pr, err := openOrFind(ctx, git, req.Repo, exists, gitprovider.NewPR{
 		Title:     req.Title,
 		Body:      creationBody(ctx, req, spec.PullRequest.Body),
 		Head:      branch,
@@ -103,15 +103,38 @@ func (j OpenPR) Handle(ctx context.Context) error {
 
 // stableBranch returns the branch already recorded in column, or records a new
 // one first, so every retry commits to and opens its PR from the same branch.
-func stableBranch(ctx context.Context, req *models.Request, column string, current *string, prefix string) (string, error) {
-	if current != nil && *current != "" {
+// The write is conditional: of two jobs racing, both end up with the winner's branch.
+func stableBranch(ctx context.Context, req *models.Request, column string, get func(*models.Request) *string, prefix string) (string, error) {
+	if current := get(req); current != nil && *current != "" {
 		return *current, nil
 	}
 	branch := prefix + "-" + suffix()
-	if err := model.Update(ctx, req, db.Values{column: branch}); err != nil {
+	n, err := model.Query[models.Request]().WhereEq("id", req.ID).WhereNull(column).Update(ctx, db.Values{column: branch})
+	if err != nil {
 		return "", err
 	}
+	if err := model.Refresh(ctx, req); err != nil {
+		return "", err
+	}
+	if current := get(req); n == 0 && current != nil {
+		return *current, nil
+	}
 	return branch, nil
+}
+
+// openOrFind opens the PR, or picks up the one an earlier attempt opened from
+// the same branch before it could record it.
+func openOrFind(ctx context.Context, git gitprovider.Provider, repo string, branchExisted bool, pr gitprovider.NewPR) (gitprovider.PR, error) {
+	if branchExisted {
+		found, ok, err := git.FindOpenPR(ctx, repo, pr.Base, pr.Head)
+		if err != nil {
+			return gitprovider.PR{}, err
+		}
+		if ok {
+			return found, nil
+		}
+	}
+	return git.OpenPR(ctx, repo, pr)
 }
 
 // takenPaths explains why req must not write its files: an older live request on
@@ -233,7 +256,7 @@ func (j Remove) Handle(ctx context.Context) error {
 	case lifecycle.PROpen:
 		return cancelPR(ctx, &req, actor, j.Reason)
 	case lifecycle.Active:
-		return openRemoval(ctx, &req, actor, j.Reason)
+		return openRemoval(ctx, &req, actor, j.Reason, j.Expired)
 	}
 	return nil
 }
@@ -254,7 +277,7 @@ func cancelPR(ctx context.Context, req *models.Request, actor *models.User, reas
 	return nil
 }
 
-func openRemoval(ctx context.Context, req *models.Request, actor *models.User, reason string) error {
+func openRemoval(ctx context.Context, req *models.Request, actor *models.User, reason string, expired bool) error {
 	git, _, err := services.From(ctx).Git.Provider(ctx, req.ConnectionID)
 	if err != nil {
 		return err
@@ -280,7 +303,7 @@ func openRemoval(ctx context.Context, req *models.Request, actor *models.User, r
 			changes = append(changes, gitprovider.Change{Path: f.Path, Delete: true})
 		}
 	}
-	branch, err := stableBranch(ctx, req, "removal_branch", req.RemovalBranch, fmt.Sprintf("tofy/remove-%d", req.ID))
+	branch, err := stableBranch(ctx, req, "removal_branch", func(r *models.Request) *string { return r.RemovalBranch }, fmt.Sprintf("tofy/remove-%d", req.ID))
 	if err != nil {
 		return err
 	}
@@ -294,12 +317,12 @@ func openRemoval(ctx context.Context, req *models.Request, actor *models.User, r
 			return fail(ctx, req, fmt.Errorf("committing the removal: %w", err))
 		}
 	}
-	pr, err := git.OpenPR(ctx, req.Repo, gitprovider.NewPR{Title: title, Body: removalBody(ctx, req, result, reason), Head: branch, Base: req.BaseBranch})
+	pr, err := openOrFind(ctx, git, req.Repo, exists, gitprovider.NewPR{Title: title, Body: removalBody(ctx, req, result, reason), Head: branch, Base: req.BaseBranch})
 	if err != nil {
 		return fail(ctx, req, fmt.Errorf("opening the removal PR: %w", err))
 	}
 	values := db.Values{
-		"removal_pr_number": pr.Number, "removal_pr_url": pr.URL,
+		"removal_pr_number": pr.Number, "removal_pr_url": pr.URL, "removal_expired": expired,
 		"removal_opened_at": clock.Now(ctx), "drift": &db.JSON[drift.Result]{V: result}, "error": nil,
 	}
 	if len(result.Modified) > 0 {
@@ -439,7 +462,7 @@ func PRClosed(ctx context.Context, req *models.Request, removal, merged bool) er
 
 var clearedRemoval = db.Values{
 	"removal_pr_number": nil, "removal_pr_url": nil, "removal_branch": nil,
-	"removal_opened_at": nil, "removal_queued_at": nil,
+	"removal_opened_at": nil, "removal_queued_at": nil, "removal_expired": false,
 }
 
 // CancelRemoval closes an open removal PR and returns the request to active,
@@ -457,7 +480,7 @@ func (j CancelRemoval) Handle(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if req.State != lifecycle.RemovalPROpen || req.RemovalPRNumber == nil {
+	if req.State != lifecycle.RemovalPROpen || req.RemovalPRNumber == nil || !req.RemovalExpired {
 		return nil
 	}
 	if req.ExpiresAt != nil && !req.ExpiresAt.After(clock.Now(ctx)) {

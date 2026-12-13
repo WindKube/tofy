@@ -214,6 +214,19 @@ func (p *Provider) OpenPR(ctx context.Context, repo string, pr gitprovider.NewPR
 	return created.pr(), nil
 }
 
+func (p *Provider) FindOpenPR(ctx context.Context, repo, base, head string) (gitprovider.PR, bool, error) {
+	owner, _, _ := strings.Cut(repo, "/")
+	q := url.Values{"state": {"open"}, "head": {owner + ":" + head}, "base": {base}}
+	var pulls []pull
+	if err := p.api.Do(ctx, http.MethodGet, "/repos/"+repo+"/pulls?"+q.Encode(), nil, &pulls); err != nil {
+		return gitprovider.PR{}, false, err
+	}
+	if len(pulls) == 0 {
+		return gitprovider.PR{}, false, nil
+	}
+	return pulls[0].pr(), true, nil
+}
+
 func (p *Provider) ClosePR(ctx context.Context, repo string, number int, comment string) error {
 	if comment != "" {
 		if err := p.api.Do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, number), map[string]string{"body": comment}, nil); err != nil {

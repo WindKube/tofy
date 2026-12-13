@@ -105,3 +105,29 @@ func TestBranchExists(t *testing.T) {
 		t.Fatal("a server error must not read as a missing branch")
 	}
 }
+
+func TestFindOpenPR(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/repos/org/infra/pulls/main/tofy/request-1":
+			io.WriteString(w, `{"number":3,"html_url":"http://f/pulls/3","state":"open"}`)
+		case "GET /api/v1/repos/org/infra/pulls/main/tofy/request-2":
+			io.WriteString(w, `{"number":4,"html_url":"http://f/pulls/4","state":"closed"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(srv.URL, "tok")
+	ctx := context.Background()
+	if pr, ok, err := p.FindOpenPR(ctx, "org/infra", "main", "tofy/request-1"); err != nil || !ok || pr.Number != 3 {
+		t.Fatalf("open PR: %+v %v %v", pr, ok, err)
+	}
+	if _, ok, err := p.FindOpenPR(ctx, "org/infra", "main", "tofy/request-2"); err != nil || ok {
+		t.Fatalf("a closed PR is not open: %v %v", ok, err)
+	}
+	if _, ok, err := p.FindOpenPR(ctx, "org/infra", "main", "tofy/request-3"); err != nil || ok {
+		t.Fatalf("no PR: %v %v", ok, err)
+	}
+}

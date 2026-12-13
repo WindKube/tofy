@@ -121,6 +121,18 @@ func (p *Provider) labelIDs(ctx context.Context, repo string, names []string) ([
 	return ids, nil
 }
 
+func (p *Provider) FindOpenPR(ctx context.Context, repo, base, head string) (gitprovider.PR, bool, error) {
+	var pl pull
+	err := p.api.Do(ctx, http.MethodGet, "/repos/"+repo+"/pulls/"+escapePath(base)+"/"+escapePath(head), nil, &pl)
+	if gitprovider.IsNotFound(err) {
+		return gitprovider.PR{}, false, nil
+	}
+	if err != nil {
+		return gitprovider.PR{}, false, err
+	}
+	return pl.pr(), pl.State == "open", nil
+}
+
 func (p *Provider) ClosePR(ctx context.Context, repo string, number int, comment string) error {
 	if comment != "" {
 		if err := p.api.Do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, number), map[string]string{"body": comment}, nil); err != nil {

@@ -105,7 +105,8 @@ func Submit(ctx context.Context, tmpl models.Template, version models.TemplateVe
 }
 
 // ChangeExpiry moves a request's expiry within its template version's policy. A
-// new expiry in the future also withdraws an open removal PR.
+// new expiry in the future also withdraws a removal PR that expiry opened; one
+// opened by "Remove now" stays.
 func ChangeExpiry(ctx context.Context, req *models.Request, actor *models.User, ttlDays *int) error {
 	version, err := model.Find[models.TemplateVersion](ctx, req.TemplateVersionID)
 	if err != nil {
@@ -119,15 +120,13 @@ func ChangeExpiry(ctx context.Context, req *models.Request, actor *models.User, 
 	}
 	next := expiry.ExpiresAt(req.CreatedAt, ttlDays)
 	values := db.Values{"expires_at": next, "reminded_7d_at": nil, "reminded_1d_at": nil}
-	if req.State != lifecycle.RemovalPROpen {
-		values["removal_queued_at"] = nil
-	}
+	withdraw := req.State == lifecycle.RemovalPROpen && req.RemovalExpired
 	msg := "Expiry removed: the request no longer expires."
 	if next != nil {
 		msg = "Expiry set to " + next.UTC().Format("2006-01-02 15:04 MST") + "."
 	}
-	if req.State == lifecycle.RemovalPROpen {
-		msg += " Tofy will close the removal PR."
+	if withdraw {
+		msg += " Tofy will close the removal PR it opened on expiry."
 	}
 	return db.Transaction(ctx, func(ctx context.Context) error {
 		if err := model.Update(ctx, req, values); err != nil {
@@ -136,7 +135,7 @@ func ChangeExpiry(ctx context.Context, req *models.Request, actor *models.User, 
 		if err := Record(ctx, req, actor, models.NoteEvent, msg); err != nil {
 			return err
 		}
-		if req.State != lifecycle.RemovalPROpen {
+		if !withdraw {
 			return nil
 		}
 		_, err := queue.Dispatch(ctx, CancelRemoval{RequestID: req.ID, ActorID: actorID(actor)})
