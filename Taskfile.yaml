@@ -1,0 +1,59 @@
+version: '3'
+
+vars:
+    COMPOSE: docker compose -f e2e/compose.yaml
+
+tasks:
+    deps:
+        desc: Install frontend and e2e dependencies
+        cmds:
+            - pnpm install --frozen-lockfile
+            - pnpm --dir e2e install --frozen-lockfile
+
+    build:
+        desc: Build the frontend and the tofy binary
+        cmds:
+            - pnpm build
+            - go build -o bin/tofy .
+
+    dev:
+        desc: Run web, worker, scheduler and Vite against the local .env
+        cmds:
+            - pnpm dev
+
+    lint:
+        desc: Go vet, gofmt and frontend checks
+        cmds:
+            - go vet ./...
+            - test -z "$(gofmt -l .)"
+            - pnpm types:check
+            - pnpm check
+
+    test:
+        desc: Unit tests and frontend checks
+        cmds:
+            - task: lint
+            - go test ./...
+
+    image:
+        desc: Build the multi-arch image (no push)
+        cmds:
+            - docker buildx build --platform linux/amd64,linux/arm64 -t tofy:local .
+
+    e2e:
+        desc: Run the Playwright suite against Dex, Forgejo, Postgres and a fake Slack
+        cmds:
+            - defer: '{{if not .KEEP}}{{.COMPOSE}} down -v --remove-orphans{{end}}'
+            - task: e2e:up
+            - '{{.COMPOSE}} run --rm playwright'
+
+    e2e:up:
+        desc: Start the e2e stack and seed the Forgejo admin
+        cmds:
+            - '{{.COMPOSE}} down -v --remove-orphans'
+            - '{{.COMPOSE}} up -d --build --wait postgres dex forgejo fakeslack tofy worker scheduler'
+            - '{{.COMPOSE}} exec -T -u git forgejo forgejo admin user create --admin --username tofy-admin --password e2e-only-password-1 --email admin@forgejo.test --must-change-password=false'
+
+    e2e:down:
+        cmds:
+            - '{{.COMPOSE}} down -v --remove-orphans'

@@ -1,0 +1,108 @@
+# Local end-to-end stack. Every credential here is a throwaway, test-only value.
+name: tofy-e2e
+
+x-tofy: &tofy
+    build:
+        context: ..
+    image: tofy:e2e
+    environment: &tofy-env
+        APP_NAME: Tofy
+        APP_ENV: production
+        APP_DEBUG: 'true'
+        APP_URL: http://tofy:8000
+        APP_KEY: 'base64:RFtSpD0hQ7OFqAlV7iV2aVqC6sp049twGgbQ3JZe920='
+        DATABASE_URL: postgres://tofy:tofy@postgres:5432/tofy?sslmode=disable
+        OIDC_ISSUER: http://dex:5556/dex
+        OIDC_CLIENT_ID: tofy
+        OIDC_CLIENT_SECRET: tofy-e2e-secret
+        OIDC_SCOPES: openid profile email groups
+        OIDC_PROVIDER_NAME: Dex
+        TOFY_ADMIN_GROUP: tofy-admins
+        TOFY_TEST_CLOCK: 'true'
+        SLACK_BOT_TOKEN: xoxb-e2e-test-token
+        SLACK_API_URL: http://fakeslack:8080/api
+    depends_on: &tofy-deps
+        postgres:
+            condition: service_healthy
+        dex:
+            condition: service_started
+        migrate:
+            condition: service_completed_successfully
+
+services:
+    postgres:
+        image: postgres:18-alpine
+        environment:
+            POSTGRES_USER: tofy
+            POSTGRES_PASSWORD: tofy
+            POSTGRES_DB: tofy
+        healthcheck:
+            test: ['CMD', 'pg_isready', '-U', 'tofy']
+            interval: 2s
+            retries: 30
+
+    dex:
+        image: ghcr.io/dexidp/dex:v2.46.1
+        command: ['dex', 'serve', '/etc/dex/config.yaml']
+        volumes:
+            - ./dex/config.yaml:/etc/dex/config.yaml:ro
+
+    forgejo:
+        image: codeberg.org/forgejo/forgejo:13
+        environment:
+            USER_UID: '1000'
+            USER_GID: '1000'
+            FORGEJO__security__INSTALL_LOCK: 'true'
+            FORGEJO__database__DB_TYPE: sqlite3
+            FORGEJO__server__ROOT_URL: http://forgejo:3000/
+            FORGEJO__server__HTTP_PORT: '3000'
+            FORGEJO__webhook__ALLOWED_HOST_LIST: '*'
+            FORGEJO__webhook__DELIVER_TIMEOUT: '10'
+            FORGEJO__service__DISABLE_REGISTRATION: 'true'
+            FORGEJO__repository__DEFAULT_BRANCH: main
+            FORGEJO__log__LEVEL: Warn
+        healthcheck:
+            test: ['CMD', 'curl', '-fsS', 'http://localhost:3000/api/healthz']
+            interval: 3s
+            retries: 40
+
+    fakeslack:
+        build: ./fakeslack
+        image: tofy-fakeslack:e2e
+
+    migrate:
+        <<: *tofy
+        command: ['migrate', '--force']
+        depends_on:
+            postgres:
+                condition: service_healthy
+
+    tofy:
+        <<: *tofy
+        ports:
+            - '127.0.0.1:8000:8000'
+
+    worker:
+        <<: *tofy
+        command: ['queue:work', '--sleep=1']
+
+    scheduler:
+        <<: *tofy
+        command: ['schedule:work']
+
+    playwright:
+        profiles: [test]
+        image: mcr.microsoft.com/playwright:v1.66.0-noble
+        working_dir: /e2e
+        environment:
+            TOFY_URL: http://tofy:8000
+            FORGEJO_URL: http://forgejo:3000
+            FAKESLACK_URL: http://fakeslack:8080
+            SCREENSHOTS_DIR: /screenshots
+            CI: 'true'
+        volumes:
+            - .:/e2e
+            - ../docs/screenshots:/screenshots
+            - /e2e/node_modules
+            - /e2e/.state
+        command: ['sh', '-c', 'npx -y pnpm@10.34.9 install --frozen-lockfile && npx pnpm@10.34.9 exec playwright test']

@@ -1,0 +1,40 @@
+# Test-only identity provider for the e2e stack. Every password is "password".
+issuer: http://dex:5556/dex
+
+storage:
+    type: memory
+
+web:
+    http: 0.0.0.0:5556
+
+oauth2:
+    skipApprovalScreen: true
+
+staticClients:
+    - id: tofy
+      name: Tofy
+      secret: tofy-e2e-secret
+      redirectURIs:
+          - http://tofy:8000/auth/oidc/callback
+
+enablePasswordDB: true
+
+staticPasswords:
+    - email: admin@example.com
+      hash: '$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W'
+      username: admin
+      name: Ada Admin
+      userID: 00000000-0000-0000-0000-000000000001
+      groups: [tofy-admins, devops]
+    - email: dev@example.com
+      hash: '$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W'
+      username: dev
+      name: Dana Developer
+      userID: 00000000-0000-0000-0000-000000000002
+      groups: [backend]
+    - email: outsider@example.com
+      hash: '$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W'
+      username: outsider
+      name: Olli Outsider
+      userID: 00000000-0000-0000-0000-000000000003
+      groups: [marketing]
