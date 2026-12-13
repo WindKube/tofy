@@ -78,6 +78,7 @@ func QueueRemoval(ctx context.Context, req models.Request, job Remove) (bool, er
 	return queued && err == nil, err
 }
 
+// remind sends the due reminder once, even when two schedulers sweep at the same time.
 func remind(ctx context.Context, req *models.Request, now time.Time) error {
 	days := expiry.ReminderDue(*req.ExpiresAt, now, req.Reminded7dAt != nil, req.Reminded1dAt != nil)
 	if days == 0 {
@@ -92,17 +93,20 @@ func remind(ctx context.Context, req *models.Request, now time.Time) error {
 		values["reminded_7d_at"] = now
 	}
 	msg := fmt.Sprintf("Request #%d \"%s\" expires %s. Extend it or let Tofy remove it.", req.ID, req.Title, req.ExpiresAt.UTC().Format("2006-01-02 15:04 MST"))
+	sent := false
 	err := db.Transaction(ctx, func(ctx context.Context) error {
-		if err := model.Update(ctx, req, values); err != nil {
+		n, err := model.Query[models.Request]().WhereEq("id", req.ID).WhereNull(column).Update(ctx, values)
+		if err != nil || n == 0 {
 			return err
 		}
+		sent = true
 		item := models.InboxItem{UserID: req.RequesterID, RequestID: req.ID, Kind: event, Message: msg}
 		if err := model.Create(ctx, &item); err != nil {
 			return err
 		}
 		return Record(ctx, req, nil, models.NoteEvent, fmt.Sprintf("Reminder sent: %d day(s) left.", days))
 	})
-	if err != nil {
+	if err != nil || !sent {
 		return err
 	}
 	Notify(ctx, req, event)

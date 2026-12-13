@@ -2,6 +2,7 @@ package feature_test
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"go.laravel.com/model"
@@ -84,7 +85,7 @@ func TestTemplatePreviewNeedsTemplateRights(t *testing.T) {
 func TestTemplatePreviewCapsTheOutput(t *testing.T) {
 	w := setup(t)
 	spec := w.version.Spec.V
-	spec.Files = []templating.File{{Name: "main.tf", Content: "{{ range 2000000000 }}xxxxxxxx{{ end }}"}}
+	spec.Files = []templating.File{{Name: "main.tf", Content: "{{ range 2000000000 }}" + strings.Repeat("x", 64) + "{{ end }}"}}
 	body := map[string]any{"spec": spec, "name": "Replica", "vars": map[string]any{"name": "orders"}}
 
 	w.client.ActingAs(&w.admin).PostJSON("/templates/preview", body).AssertOK().AssertJSONPath("error", "main.tf: "+templating.ErrTooLarge.Error())

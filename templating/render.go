@@ -9,7 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"text/template/parse"
 	"time"
+	"unicode/utf8"
 )
 
 // Data is what placeholders see: {{ .Vars.name }}, {{ .Request.ID }}, {{ .Template.Name }}.
@@ -47,8 +49,8 @@ type Rendered struct {
 // own ${} and %{} syntax is left alone because only {{ }} is template syntax.
 func Render(spec Spec, data Data, now time.Time) (Rendered, error) {
 	var out Rendered
-	budget := MaxRenderedBytes
-	base, err := expand("path pattern", spec.PathPattern, data, now, &budget)
+	limits := &budget{bytes: MaxRenderedBytes, steps: MaxRenderSteps}
+	base, err := expand("path pattern", spec.PathPattern, data, now, limits)
 	if err != nil {
 		return out, err
 	}
@@ -56,11 +58,14 @@ func Render(spec Spec, data Data, now time.Time) (Rendered, error) {
 	if err != nil {
 		return out, err
 	}
+	if utf8.RuneCountInString(base) > MaxTitleLength {
+		return out, fmt.Errorf("the path %q is longer than %d characters", base, MaxTitleLength)
+	}
 	out.BasePath = base
 
 	seen := map[string]bool{}
 	for _, f := range spec.Files {
-		name, err := expand("file name "+f.Name, f.Name, data, now, &budget)
+		name, err := expand("file name "+f.Name, f.Name, data, now, limits)
 		if err != nil {
 			return out, err
 		}
@@ -72,7 +77,7 @@ func Render(spec Spec, data Data, now time.Time) (Rendered, error) {
 			return out, fmt.Errorf("two files render to %s", full)
 		}
 		seen[full] = true
-		content, err := expand(f.Name, f.Content, data, now, &budget)
+		content, err := expand(f.Name, f.Content, data, now, limits)
 		if err != nil {
 			return out, err
 		}
@@ -83,10 +88,13 @@ func Render(spec Spec, data Data, now time.Time) (Rendered, error) {
 	if strings.TrimSpace(title) == "" {
 		title = "Tofy: {{ .Template.Name }} at {{ .Request.ID }}"
 	}
-	if out.Title, err = expand("PR title", title, data, now, &budget); err != nil {
+	if out.Title, err = expand("PR title", title, data, now, limits); err != nil {
 		return out, err
 	}
-	if out.Body, err = expand("PR body", spec.PullRequest.Body, data, now, &budget); err != nil {
+	if utf8.RuneCountInString(out.Title) > MaxTitleLength {
+		return out, fmt.Errorf("the PR title is longer than %d characters", MaxTitleLength)
+	}
+	if out.Body, err = expand("PR body", spec.PullRequest.Body, data, now, limits); err != nil {
 		return out, err
 	}
 	return out, nil
@@ -96,34 +104,96 @@ func Render(spec Spec, data Data, now time.Time) (Rendered, error) {
 // {{ range 2000000000 }}x{{ end }} fails instead of exhausting memory.
 const MaxRenderedBytes = 1 << 20
 
-var ErrTooLarge = fmt.Errorf("the rendered output exceeds %d KiB", MaxRenderedBytes>>10)
+// MaxRenderSteps caps the loop iterations and template calls of one Render, so
+// {{ range 2000000000 }}{{ end }} or a recursive {{ template }}, which write
+// nothing, fail instead of spinning a CPU.
+const MaxRenderSteps = 100_000
+
+// MaxTitleLength is the most the PR title and the base path may hold: their
+// columns are varchar(255).
+const MaxTitleLength = 255
+
+var (
+	ErrTooLarge     = fmt.Errorf("the rendered output exceeds %d KiB", MaxRenderedBytes>>10)
+	ErrTooManySteps = fmt.Errorf("the template runs more than %d loop iterations or template calls", MaxRenderSteps)
+)
+
+type budget struct {
+	bytes int
+	steps int
+}
 
 type cappedWriter struct {
-	buf  bytes.Buffer
-	left *int
+	buf    bytes.Buffer
+	budget *budget
 }
 
 func (w *cappedWriter) Write(p []byte) (int, error) {
-	if len(p) > *w.left {
+	if len(p) > w.budget.bytes {
 		return 0, ErrTooLarge
 	}
-	*w.left -= len(p)
+	w.budget.bytes -= len(p)
 	return w.buf.Write(p)
 }
 
-func expand(name, text string, data Data, now time.Time, budget *int) (string, error) {
-	t, err := template.New(name).Option("missingkey=error").Funcs(funcs(now)).Parse(text)
+// stepFunc is called at the start of every range iteration and template call.
+const stepFunc = "tofyStep"
+
+func expand(name, text string, data Data, now time.Time, b *budget) (string, error) {
+	fm := funcs(now)
+	fm[stepFunc] = func() (string, error) {
+		if b.steps--; b.steps < 0 {
+			return "", ErrTooManySteps
+		}
+		return "", nil
+	}
+	t, err := template.New(name).Option("missingkey=error").Funcs(fm).Parse(text)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", name, err)
 	}
-	w := &cappedWriter{left: budget}
+	step, err := template.New(stepFunc).Funcs(fm).Parse("{{ " + stepFunc + " }}")
+	if err != nil {
+		return "", err
+	}
+	for _, tt := range t.Templates() {
+		if tt.Tree != nil {
+			countSteps(tt.Tree.Root, step.Tree.Root.Nodes[0])
+			tt.Tree.Root.Nodes = append([]parse.Node{step.Tree.Root.Nodes[0]}, tt.Tree.Root.Nodes...)
+		}
+	}
+	w := &cappedWriter{budget: b}
 	if err := t.Execute(w, data); err != nil {
-		if errors.Is(err, ErrTooLarge) {
-			return "", fmt.Errorf("%s: %w", name, ErrTooLarge)
+		for _, limit := range []error{ErrTooLarge, ErrTooManySteps} {
+			if errors.Is(err, limit) {
+				return "", fmt.Errorf("%s: %w", name, limit)
+			}
 		}
 		return "", fmt.Errorf("%s: %w", name, err)
 	}
 	return w.buf.String(), nil
+}
+
+// countSteps puts the step call first in the body of every range under n.
+func countSteps(n parse.Node, step parse.Node) {
+	switch n := n.(type) {
+	case *parse.ListNode:
+		if n == nil {
+			return
+		}
+		for _, c := range n.Nodes {
+			countSteps(c, step)
+		}
+	case *parse.IfNode:
+		countSteps(n.List, step)
+		countSteps(n.ElseList, step)
+	case *parse.WithNode:
+		countSteps(n.List, step)
+		countSteps(n.ElseList, step)
+	case *parse.RangeNode:
+		countSteps(n.List, step)
+		countSteps(n.ElseList, step)
+		n.List.Nodes = append([]parse.Node{step}, n.List.Nodes...)
+	}
 }
 
 func funcs(now time.Time) template.FuncMap {

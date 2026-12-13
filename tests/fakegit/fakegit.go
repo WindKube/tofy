@@ -21,6 +21,9 @@ type Host struct {
 	Closed   []int
 	failOpen int
 	loseOpen int
+
+	// BeforeOpenPR, when set, runs at the start of every OpenPR call.
+	BeforeOpenPR func()
 }
 
 type PR struct {
@@ -121,6 +124,9 @@ func (h *Host) BranchExists(_ context.Context, _, branch string) (bool, error) {
 }
 
 func (h *Host) OpenPR(_ context.Context, _ string, pr gitprovider.NewPR) (gitprovider.PR, error) {
+	if h.BeforeOpenPR != nil {
+		h.BeforeOpenPR()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.failOpen > 0 {

@@ -46,12 +46,15 @@ func (j OpenPR) Handle(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if req.State != lifecycle.Pending {
+	if req.State != lifecycle.Pending && !orphaned(req) {
 		return nil
 	}
 	git, _, err := services.From(ctx).Git.Provider(ctx, req.ConnectionID)
 	if err != nil {
 		return err
+	}
+	if orphaned(req) {
+		return closeOrphan(ctx, git, &req)
 	}
 	spec := req.Version.Spec.V
 	branch, err := stableBranch(ctx, &req, "branch", func(r *models.Request) *string { return r.Branch }, fmt.Sprintf("tofy/request-%d", req.ID))
@@ -94,11 +97,37 @@ func (j OpenPR) Handle(ctx context.Context) error {
 	err = Move(ctx, &req, lifecycle.PROpen, nil, fmt.Sprintf("Opened PR #%d.", pr.Number), db.Values{
 		"pr_number": pr.Number, "pr_url": pr.URL, "error": nil,
 	})
+	if errors.Is(err, ErrStale) {
+		if err := model.Refresh(ctx, &req); err != nil {
+			return err
+		}
+		if orphaned(req) {
+			return closeOrphan(ctx, git, &req)
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	Notify(ctx, &req, "pr_opened")
 	return nil
+}
+
+// orphaned is a request cancelled while its OpenPR job was committing: the job
+// may have opened a PR that nothing tracks.
+func orphaned(req models.Request) bool {
+	return req.State == lifecycle.Cancelled && req.Branch != nil && req.PRNumber == nil
+}
+
+func closeOrphan(ctx context.Context, git gitprovider.Provider, req *models.Request) error {
+	pr, open, err := git.FindOpenPR(ctx, req.Repo, req.BaseBranch, *req.Branch)
+	if err != nil || !open {
+		return err
+	}
+	if err := git.ClosePR(ctx, req.Repo, pr.Number, "Closed by Tofy: the request was cancelled while this PR was being opened."); err != nil {
+		return err
+	}
+	return Record(ctx, req, nil, models.NoteEvent, fmt.Sprintf("Closed PR #%d: it was opened after the request was cancelled.", pr.Number))
 }
 
 // stableBranch returns the branch already recorded in column, or records a new
@@ -159,15 +188,16 @@ func takenPaths(ctx context.Context, git gitprovider.Provider, req models.Reques
 	return "", nil
 }
 
-// ClaimedPaths reports the paths of req that another live request on the same
-// connection, repository and base branch already holds. A saved request only
-// yields to older ones, so of two racing submissions the newer one fails.
+// ClaimedPaths reports the paths of req that another request on the same
+// connection, repository and base branch already holds. Removed, cancelled and
+// failed requests hold none: a failed one never got its files merged. A saved
+// request only yields to older ones, so of two racing submissions the newer one fails.
 func ClaimedPaths(ctx context.Context, req models.Request) (string, error) {
 	q := model.Query[models.Request]().
 		WhereEq("connection_id", req.ConnectionID).
 		WhereEq("repo", req.Repo).
 		WhereEq("base_branch", req.BaseBranch).
-		WhereNotIn("state", []lifecycle.State{lifecycle.Removed, lifecycle.Cancelled})
+		WhereNotIn("state", []lifecycle.State{lifecycle.Removed, lifecycle.Cancelled, lifecycle.Failed})
 	if req.ID != 0 {
 		q = q.WhereLt("id", req.ID)
 	}
