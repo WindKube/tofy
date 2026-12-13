@@ -1,0 +1,52 @@
+slug: rds-read-replica
+name: RDS Read Replica
+owner_group: devops
+locked: true
+connection: github
+spec:
+    description: A read replica of an existing RDS instance.
+    allowed_groups: [backend]
+    slack_channel: C0123456789
+    target:
+        repo: acme/terraform
+        base_branch: main
+    path_pattern: 'rds/{{ .Vars.name }}/'
+    files:
+        - name: main.tf
+          content: |
+              module "replica" {
+                source         = "./modules/rds-read-replica"
+                identifier     = "{{ .Vars.name }}"
+                source_db      = "{{ .Vars.source }}"
+                instance_class = "{{ .Vars.instance_class }}"
+
+                tags = {
+                  team      = "${var.team}"
+                  requester = "{{ .Request.RequesterEmail }}"
+                }
+              }
+    variables:
+        - name: name
+          label: Replica name
+          type: string
+          required: true
+          validation:
+              regex: '^[a-z][a-z0-9-]*$'
+        - name: instance_class
+          label: Instance class
+          type: enum
+          default: db.t4g.medium
+          validation:
+              allowed_values: [db.t4g.medium, db.t4g.large]
+        - name: source
+          label: Source instance
+          type: string
+          required: true
+    pull_request:
+        title: 'Add RDS read replica {{ .Vars.name }}'
+        body: 'Requested by {{ .Request.RequesterEmail }} through Tofy.'
+        labels: [tofy]
+    expiry:
+        default_ttl_days: 30
+        max_ttl_days: 90
+        extendable: true

@@ -1,0 +1,54 @@
+name-template: 'v$RESOLVED_VERSION'
+tag-template: 'v$RESOLVED_VERSION'
+
+categories:
+    - title: 'Breaking changes'
+      labels: ['breaking']
+    - title: 'Features'
+      labels: ['feature', 'enhancement']
+    - title: 'Fixes'
+      labels: ['fix', 'bug']
+    - title: 'Security'
+      labels: ['security']
+    - title: 'Documentation'
+      labels: ['documentation']
+    - title: 'Dependencies'
+      labels: ['dependencies']
+      collapse-after: 5
+    - title: 'Maintenance'
+      labels: ['chore', 'refactor', 'ci', 'test']
+
+exclude-labels:
+    - 'skip-changelog'
+
+change-template: '- $TITLE (#$NUMBER) @$AUTHOR'
+change-title-escapes: '\<*_&`#@'
+no-changes-template: '- No changes'
+
+version-resolver:
+    major:
+        labels: ['major', 'breaking']
+    minor:
+        labels: ['minor', 'feature', 'enhancement']
+    patch:
+        labels: ['patch', 'fix', 'bug', 'security', 'documentation', 'dependencies', 'chore', 'refactor', 'ci', 'test']
+    default: patch
+
+template: |
+    ## What's changed
+
+    $CHANGES
+
+    ## Container image
+
+    ```
+    docker pull ghcr.io/windkube/tofy:$RESOLVED_VERSION
+    ```
+
+    Multi-arch (`linux/amd64`, `linux/arm64`), with build provenance:
+
+    ```
+    gh attestation verify oci://ghcr.io/windkube/tofy:$RESOLVED_VERSION --owner $OWNER
+    ```
+
+    **Full changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION
