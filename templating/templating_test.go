@@ -2,6 +2,7 @@ package templating
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -246,5 +247,62 @@ func TestRenderRejectsTitlesAndPathsTheDatabaseCannotHold(t *testing.T) {
 	spec.PathPattern = strings.Repeat("a", MaxTitleLength) + "/"
 	if _, err := Render(spec, rdsData(), now); err == nil {
 		t.Fatal("want an error for a long base path")
+	}
+}
+
+func TestRenderBoundsBuiltText(t *testing.T) {
+	big := strings.Repeat("a", MaxRenderedBytes/3)
+	for name, content := range map[string]string{
+		"printf doubling":   `{{ $s := "x" }}{{ range 64 }}{{ $s = printf "%s%s" $s $s }}{{ end }}`,
+		"printf width":      `{{ $s := printf "%1000000d%1000000d" 1 2 }}`,
+		"printf precision":  `{{ $s := printf "%.1000000f%.1000000f" 1.0 2.0 }}`,
+		"printf many args":  `{{ $s := printf "%1000000s" "" }}{{ $t := printf "%s%s%s%s%s%s%s%s" $s $s $s $s $s $s $s $s }}`,
+		"printf arg index":  `{{ $s := printf "%600000s" "" }}{{ $t := printf "%[1]s%[1]s" $s }}`,
+		"print doubling":    `{{ $s := "x" }}{{ range 64 }}{{ $s = print $s $s }}{{ end }}`,
+		"println doubling":  `{{ $s := "x" }}{{ range 64 }}{{ $s = println $s $s }}{{ end }}`,
+		"join doubling":     `{{ $s := "x" }}{{ range 64 }}{{ $s = join $s $.Vars.pair }}{{ end }}`,
+		"join separator":    `{{ $s := printf "%600000s" "" }}{{ $t := join $s .Vars.pair }}`,
+		"html growth":       `{{ $s := "&" }}{{ range 64 }}{{ $s = html $s $s }}{{ end }}`,
+		"js growth":         `{{ $s := "<" }}{{ range 64 }}{{ $s = js $s }}{{ end }}`,
+		"urlquery growth":   `{{ $s := "%" }}{{ range 64 }}{{ $s = urlquery $s $s }}{{ end }}`,
+		"quote growth":      `{{ $s := "\"" }}{{ range 64 }}{{ $s = quote $s }}{{ end }}`,
+		"upper in vars":     `{{ $a := upper .Vars.big }}{{ $b := upper .Vars.big }}{{ $c := upper .Vars.big }}{{ $d := upper .Vars.big }}`,
+		"lower in a loop":   `{{ range 4 }}{{ $a := lower $.Vars.big }}{{ end }}`,
+		"slug in a pipe":    `{{ range 4 }}{{ $a := $.Vars.big | slug }}{{ end }}`,
+		"now.Format layout": `{{ range 4 }}{{ $a := now.Format $.Vars.big }}{{ end }}`,
+		"nested calls":      `{{ $a := len (printf "%s%s%s%s" .Vars.big .Vars.big .Vars.big .Vars.big) }}`,
+	} {
+		spec := rdsSpec()
+		spec.Files = []File{{Name: "main.tf", Content: content}}
+		data := rdsData()
+		data.Vars["big"] = big
+		data.Vars["pair"] = []string{"a", "b", "c"}
+
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		start := time.Now()
+		_, err := Render(spec, data, now)
+		runtime.ReadMemStats(&after)
+		if !errors.Is(err, ErrTooMuchText) {
+			t.Errorf("%s: want ErrTooMuchText, got %v", name, err)
+		}
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("%s: took %s", name, took)
+		}
+		if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 64<<20 {
+			t.Errorf("%s: allocated %d MiB", name, alloc>>20)
+		}
+	}
+}
+
+func TestRenderBuiltinsKeepTheirOutput(t *testing.T) {
+	spec := Spec{PathPattern: "x/", Files: []File{{Name: "a", Content: `{{ print "a" "b" 1 2 }}|{{ println 1 "x" }}|{{ printf "%05.1f|%-3s|%q|%[1]v|%x" 3.14159 "x" "y" "hi" }}|{{ html "<a&b>" }}|{{ js "a'b" }}|{{ urlquery "a b" }}|{{ join "," .Vars.list }}|{{ len (printf "%s" "abc") }}`}}}
+	out, err := Render(spec, Data{Vars: map[string]any{"list": []any{1, "b"}}}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ab1 2|1 x\n|003.1|x  |\"y\"|3.14159|78|&lt;a&amp;b&gt;|a\\'b|a+b|1,b|3"
+	if got := out.Files[0].Content; got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
 	}
 }
