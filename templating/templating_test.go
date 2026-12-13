@@ -182,7 +182,7 @@ func TestRenderRejectsCIDirectories(t *testing.T) {
 
 func TestRenderCapsOutput(t *testing.T) {
 	spec := rdsSpec()
-	spec.Files = []File{{Name: "main.tf", Content: "{{ range 2000000000 }}xxxxxxxx{{ end }}"}}
+	spec.Files = []File{{Name: "main.tf", Content: "{{ range 2000000000 }}" + strings.Repeat("x", 64) + "{{ end }}"}}
 	if _, err := Render(spec, rdsData(), now); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("want ErrTooLarge, got %v", err)
 	}
@@ -196,5 +196,55 @@ func TestRenderCapsOutput(t *testing.T) {
 	spec.Files = []File{{Name: "a.tf", Content: half}}
 	if _, err := Render(spec, rdsData(), now); err != nil {
 		t.Fatalf("output under the cap must render: %v", err)
+	}
+}
+
+func TestRenderBoundsLoopsAndTemplateCalls(t *testing.T) {
+	spec := rdsSpec()
+	for name, content := range map[string]string{
+		"empty range":    "{{ range 2000000000 }}{{ end }}",
+		"range on a var": "{{ range .Vars.count }}{{ end }}",
+		"nested ranges":  "{{ range 50000 }}{{ range 50000 }}{{ end }}{{ end }}",
+		"recursion":      `{{ define "a" }}{{ if . }}{{ template "a" (slice . 1) }}{{ template "a" (slice . 1) }}{{ end }}{{ end }}{{ template "a" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }}`,
+	} {
+		spec.Files = []File{{Name: "main.tf", Content: content}}
+		data := rdsData()
+		data.Vars["count"] = int64(1 << 52)
+		start := time.Now()
+		if _, err := Render(spec, data, now); !errors.Is(err, ErrTooManySteps) {
+			t.Errorf("%s: want ErrTooManySteps, got %v", name, err)
+		}
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("%s: took %s", name, took)
+		}
+	}
+
+	spec.Files = []File{{Name: "main.tf", Content: `{{ range $i, $s := .Vars.subnets }}{{ $i }}={{ $s }} {{ end }}{{ range 3 }}.{{ end }}`}}
+	data := rdsData()
+	data.Vars["subnets"] = []string{"a", "b"}
+	out, err := Render(spec, data, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.Files[0].Content; got != "0=a 1=b ..." {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestRenderRejectsTitlesAndPathsTheDatabaseCannotHold(t *testing.T) {
+	spec := rdsSpec()
+	spec.PullRequest.Title = strings.Repeat("é", MaxTitleLength)
+	if _, err := Render(spec, rdsData(), now); err != nil {
+		t.Fatalf("a title at the limit must render: %v", err)
+	}
+	spec.PullRequest.Title += "x"
+	if _, err := Render(spec, rdsData(), now); err == nil {
+		t.Fatal("want an error for a long title")
+	}
+
+	spec = rdsSpec()
+	spec.PathPattern = strings.Repeat("a", MaxTitleLength) + "/"
+	if _, err := Render(spec, rdsData(), now); err == nil {
+		t.Fatal("want an error for a long base path")
 	}
 }

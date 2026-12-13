@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"go.laravel.com/model"
@@ -86,8 +87,12 @@ func (j SendNotification) Failed(ctx context.Context, err error) error {
 	return nil
 }
 
+// slackEscape keeps a title that requesters shape through variables from
+// pinging @channel or posting disguised links.
+var slackEscape = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
 func NotificationText(ctx context.Context, req models.Request, event string) string {
-	text := fmt.Sprintf("Tofy %s request #%d \"%s\": <%s|open in Tofy>", eventText[event], req.ID, req.Title, RequestURL(ctx, req.ID))
+	text := fmt.Sprintf("Tofy %s request #%d \"%s\": <%s|open in Tofy>", eventText[event], req.ID, slackEscape.Replace(req.Title), RequestURL(ctx, req.ID))
 	pr := req.PRURL
 	if req.RemovalPRURL != nil {
 		pr = req.RemovalPRURL
